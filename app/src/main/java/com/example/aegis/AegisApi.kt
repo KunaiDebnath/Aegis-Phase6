@@ -149,6 +149,28 @@ data class ServerDiscoveryResponse(
     val version: String? = null
 )
 
+data class VoiceAgentDispatchRequest(
+    val event_id: String,
+    val device_id: String? = null
+)
+
+data class VoiceAgentDispatchResponse(
+    val session_id: String,
+    val event_id: String,
+    val room_name: String,
+    val status: String,
+    val message: String
+)
+
+data class VoiceAgentStatusResponse(
+    val event_id: String,
+    val has_session: Boolean,
+    val status: String,
+    val room_name: String? = null,
+    val created_at_iso: String? = null
+)
+
+
 interface AegisApi {
 
     @GET("health")
@@ -221,6 +243,16 @@ interface AegisApi {
         @Path("deviceId") deviceId: String,
         @Body request: SaveEmergencyContactRequest
     ): Response<EmergencyContactResponse>
+
+    @POST("api/calls/voice-agent/dispatch")
+    suspend fun dispatchVoiceAgent(
+        @Body request: VoiceAgentDispatchRequest
+    ): Response<VoiceAgentDispatchResponse>
+
+    @GET("api/calls/voice-agent/{eventId}/status")
+    suspend fun getVoiceAgentStatus(
+        @Path("eventId") eventId: String
+    ): Response<VoiceAgentStatusResponse>
 }
 
 object AegisApiClient {

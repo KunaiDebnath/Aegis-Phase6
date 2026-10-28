@@ -740,6 +740,14 @@ fun LiveAudioCallScreen(
         }
         AegisStatusPill(label = statusLabel, tone = statusTone)
 
+        if (LiveKitCallManager.isAgentInRoom.value) {
+            Spacer(modifier = Modifier.height(6.dp))
+            AegisStatusPill(
+                label = "AI Safety Assistant Active",
+                tone = AegisStatusTone.GOOD
+            )
+        }
+
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(

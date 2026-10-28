@@ -738,7 +738,10 @@ fun ActiveEmergencyScreen(
                 AegisTimelineItem(
                     time = "14:32:21",
                     title = "Audio call session",
-                    detail = if (LiveKitCallManager.isCallActive) "LiveKit 2-way call connected" else "Signaling established",
+                    detail = if (LiveKitCallManager.isCallActive) {
+                        if (LiveKitCallManager.isAgentInRoom.value) "LiveKit 2-way call + AI Assistant active"
+                        else "LiveKit 2-way call connected"
+                    } else "Signaling established",
                     isLast = true
                 )
             }

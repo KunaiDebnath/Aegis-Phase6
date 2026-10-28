@@ -65,5 +65,20 @@ class SignalingConnectionManager:
 
         return delivered
 
+    async def broadcast(self, message: dict):
+        """
+        Sends a JSON signaling message to all currently connected devices.
+        """
+        message_str = json.dumps(message)
+        for device_id, sockets in list(self._active_connections.items()):
+            dead = set()
+            for ws in list(sockets):
+                try:
+                    await ws.send_text(message_str)
+                except Exception:
+                    dead.add(ws)
+            for ws in dead:
+                self.disconnect(device_id, ws)
+
 
 signaling_manager = SignalingConnectionManager()

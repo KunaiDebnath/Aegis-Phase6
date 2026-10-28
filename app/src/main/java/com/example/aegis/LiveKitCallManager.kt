@@ -59,6 +59,8 @@ object LiveKitCallManager {
     val activeRoomName = mutableStateOf<String?>(null)
     val activeEventId = mutableStateOf<String?>(null)
     val currentIdentity = mutableStateOf<String?>(null)
+    val isAgentInRoom = mutableStateOf(false)
+    val agentStatusMessage = mutableStateOf("AI Assistant: Standby")
 
     val isCallActive: Boolean
         get() = callState.value == CallState.CONNECTING ||
@@ -287,19 +289,12 @@ object LiveKitCallManager {
                 val idStr = participant.identity?.value ?: participant.sid?.value ?: "user"
                 val nameStr = participant.name?.ifBlank { idStr } ?: idStr
                 Log.i(TAG, "Remote participant connected: $nameStr ($idStr)")
-                remoteParticipantIdentity.value = idStr
-                remoteParticipantName.value = nameStr
-                callState.value = CallState.CONNECTED
-                callStatusMessage.value = "Connected. Two-way audio active with: $nameStr"
+                updateParticipantState(room)
             }
             is RoomEvent.ParticipantDisconnected -> {
                 val participant = event.participant
                 val idStr = participant.identity?.value ?: participant.sid?.value ?: ""
                 Log.i(TAG, "Remote participant disconnected: $idStr")
-                if (remoteParticipantIdentity.value == idStr) {
-                    remoteParticipantIdentity.value = null
-                    remoteParticipantName.value = null
-                }
                 updateParticipantState(room)
             }
             is RoomEvent.TrackPublished -> {
@@ -377,14 +372,36 @@ object LiveKitCallManager {
 
     private fun updateParticipantState(room: Room) {
         val remotes = room.remoteParticipants.values
-        if (remotes.isNotEmpty()) {
-            val firstRemote = remotes.first()
-            val idStr = firstRemote.identity?.value ?: firstRemote.sid?.value ?: "user"
-            val nameStr = firstRemote.name?.ifBlank { idStr } ?: idStr
+        var humanRemote: RemoteParticipant? = null
+        var foundAgent = false
+
+        for (p in remotes) {
+            val identity = p.identity?.value ?: p.sid?.value ?: ""
+            if (identity.startsWith("aegis-ai-agent") || identity.contains("agent")) {
+                foundAgent = true
+            } else {
+                if (humanRemote == null) {
+                    humanRemote = p
+                }
+            }
+        }
+
+        isAgentInRoom.value = foundAgent
+        agentStatusMessage.value = if (foundAgent) "AI Safety Assistant: Active in call" else "AI Safety Assistant: Standby"
+
+        if (humanRemote != null) {
+            val idStr = humanRemote.identity?.value ?: humanRemote.sid?.value ?: "user"
+            val nameStr = humanRemote.name?.ifBlank { idStr } ?: idStr
             remoteParticipantIdentity.value = idStr
             remoteParticipantName.value = nameStr
             callState.value = CallState.CONNECTED
-            callStatusMessage.value = "Connected. Two-way audio active with: $nameStr"
+            val agentSuffix = if (foundAgent) " (AI Assistant present)" else ""
+            callStatusMessage.value = "Connected. Two-way audio active with: $nameStr$agentSuffix"
+        } else if (foundAgent) {
+            remoteParticipantIdentity.value = null
+            remoteParticipantName.value = null
+            callState.value = CallState.CONNECTED
+            callStatusMessage.value = "Connected with AEGIS AI Assistant. Waiting for responder to join..."
         } else {
             remoteParticipantIdentity.value = null
             remoteParticipantName.value = null
@@ -427,6 +444,8 @@ object LiveKitCallManager {
         remoteParticipantName.value = null
         activeRoomName.value = null
         isMicMuted.value = false
+        isAgentInRoom.value = false
+        agentStatusMessage.value = "AI Assistant: Standby"
 
         val ctx = context?.applicationContext ?: applicationContext
         if (ctx != null) {

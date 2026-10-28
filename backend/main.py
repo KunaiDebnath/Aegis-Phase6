@@ -2,6 +2,7 @@ import os
 import re
 import uuid
 import logging
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query, Path, Header
@@ -12,7 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from livekit import api as livekit_api
 
 from database import Base, SessionLocal, check_database_connection, engine
-from models import EmergencyEvent, TrustedContact, CallInvitation, DeviceRegistration
+from models import EmergencyEvent, TrustedContact, CallInvitation, DeviceRegistration, VoiceAgentSession
 from signaling import signaling_manager
 from fcm_notifier import send_fcm_call_invitation, init_firebase_admin, get_fcm_status
 from discovery import advertiser, detect_lan_ip
@@ -190,6 +191,62 @@ class FcmTestRequest(BaseModel):
 
 
 # ---------------------------------------------------------
+# Voice Agent Models (Phase 8 AI Agent)
+# ---------------------------------------------------------
+
+class VoiceAgentDispatchRequest(BaseModel):
+    event_id: str = Field(min_length=36, max_length=64)
+    device_id: str | None = Field(default=None, max_length=100)
+
+    @field_validator("event_id", mode="before")
+    @classmethod
+    def validate_event_id(cls, v: str) -> str:
+        if not isinstance(v, str):
+            raise ValueError("event_id must be a string")
+        clean = v.strip()
+        try:
+            parsed_uuid = uuid.UUID(clean)
+            canonical = str(parsed_uuid)
+            if clean.lower() != canonical:
+                raise ValueError("event_id must be a canonical 36-character UUID string (8-4-4-4-12)")
+            return canonical
+        except Exception:
+            raise ValueError("event_id must be a valid 36-character canonical UUID")
+
+
+class VoiceAgentDispatchResponse(BaseModel):
+    session_id: str
+    event_id: str
+    room_name: str
+    status: str
+    message: str
+
+
+class VoiceAgentStatusResponse(BaseModel):
+    event_id: str
+    has_session: bool
+    status: str
+    room_name: str | None = None
+    created_at_iso: str | None = None
+
+
+class IncidentContextResponse(BaseModel):
+    event_id: str
+    status: str
+    created_at_iso: str | None = None
+    trigger_source: str = "manual"
+    has_location: bool = False
+    latitude: float | None = None
+    longitude: float | None = None
+    location_accuracy_meters: float | None = None
+    guardian_acknowledged: bool = False
+    guardian_name: str | None = None
+    responders_dispatched: bool = False
+    notes: str | None = None
+
+
+
+# ---------------------------------------------------------
 # Helper Functions
 # ---------------------------------------------------------
 
@@ -254,6 +311,29 @@ def generate_livekit_token(
         identity=clean_device_id,
         expires_in_seconds=600,
     )
+
+
+async def notify_agent_daemon_to_join(event_id: str, room_name: str, token: str):
+    """
+    Non-blocking async notification to standalone Python AI Agent daemon.
+    If the agent service is offline or starting, logs cleanly without interrupting calling.
+    """
+    agent_url = os.getenv("AGENT_SERVICE_URL", "http://127.0.0.1:8080").rstrip("/")
+    agent_secret = os.getenv("AEGIS_AGENT_SECRET", "aegis_agent_internal_secret_key_64")
+    headers = {"X-Aegis-Agent-Secret": agent_secret}
+    payload = {
+        "event_id": event_id,
+        "room_name": room_name,
+        "token": token,
+    }
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.post(f"{agent_url}/dispatch", json=payload, headers=headers)
+            logger.info(f"Agent daemon notified for event {event_id}: HTTP {resp.status_code}")
+    except Exception as e:
+        logger.warning(f"Could not reach agent daemon at {agent_url} (running in standby): {e}")
+
 
 
 # ---------------------------------------------------------
@@ -482,6 +562,205 @@ def get_call_info(event_id: str = Path(min_length=1, max_length=64)):
             "status": event.status,
             "can_call": event.status == "active",
         }
+
+
+# ---------------------------------------------------------
+# Voice Agent Calling Endpoints (Phase 8 AI Voice Agent)
+# ---------------------------------------------------------
+
+@app.post("/api/calls/voice-agent/dispatch", response_model=VoiceAgentDispatchResponse, status_code=202)
+async def dispatch_voice_agent(request: VoiceAgentDispatchRequest):
+    event_id = request.event_id
+    with SessionLocal() as db:
+        event = db.get(EmergencyEvent, event_id)
+        if not event:
+            raise HTTPException(status_code=404, detail="Emergency event not found or unauthorized")
+        if event.status != "active":
+            raise HTTPException(status_code=400, detail="Emergency event is not active")
+
+        # Idempotency check: see if session already exists for this event
+        existing = db.scalar(
+            select(VoiceAgentSession).where(
+                and_(
+                    VoiceAgentSession.emergency_event_id == event_id,
+                    VoiceAgentSession.status.in_(["starting", "active"]),
+                )
+            ).order_by(VoiceAgentSession.created_at.desc())
+        )
+        if existing:
+            logger.info(f"Voice agent already active for event {event_id} (session: {existing.id})")
+            return VoiceAgentDispatchResponse(
+                session_id=existing.id,
+                event_id=event_id,
+                room_name=existing.room_name,
+                status="already_active",
+                message="Voice agent is already active in this room.",
+            )
+
+        room_name = f"emergency-{event.id}"
+        agent_session = VoiceAgentSession(
+            emergency_event_id=event.id,
+            room_name=room_name,
+            agent_identity="aegis-ai-agent",
+            status="active",
+            dispatched_by=request.device_id,
+        )
+        db.add(agent_session)
+        db.commit()
+        db.refresh(agent_session)
+
+        # Generate signed agent token
+        try:
+            token_resp = generate_livekit_token(
+                event_id=event.id,
+                device_id="aegis-ai-agent",
+                participant_name="AEGIS AI Assistant",
+            )
+            token = token_resp.token
+        except Exception as e:
+            token = ""
+            logger.warning(f"Could not generate agent LiveKit token: {e}")
+
+        # Notify standalone agent daemon in background (non-blocking)
+        asyncio.create_task(notify_agent_daemon_to_join(event.id, room_name, token))
+
+        # Broadcast signaling to all connected devices over WebSocket
+        agent_event = {
+            "type": "voice_agent_dispatched",
+            "emergency_event_id": event.id,
+            "session_id": agent_session.id,
+            "room_name": room_name,
+            "agent_identity": "aegis-ai-agent",
+            "status": "active",
+        }
+        await signaling_manager.broadcast(agent_event)
+
+        return VoiceAgentDispatchResponse(
+            session_id=agent_session.id,
+            event_id=event.id,
+            room_name=room_name,
+            status="dispatched",
+            message="Voice agent dispatched to room.",
+        )
+
+
+@app.get("/api/calls/voice-agent/{event_id}/status", response_model=VoiceAgentStatusResponse)
+def get_voice_agent_status(event_id: str = Path(min_length=1, max_length=64)):
+    with SessionLocal() as db:
+        event = db.get(EmergencyEvent, event_id)
+        if not event:
+            raise HTTPException(status_code=404, detail="Emergency event not found")
+
+        session = db.scalar(
+            select(VoiceAgentSession).where(
+                VoiceAgentSession.emergency_event_id == event_id
+            ).order_by(VoiceAgentSession.created_at.desc())
+        )
+        if not session:
+            return VoiceAgentStatusResponse(
+                event_id=event_id,
+                has_session=False,
+                status="none",
+            )
+
+        return VoiceAgentStatusResponse(
+            event_id=event_id,
+            has_session=True,
+            status=session.status,
+            room_name=session.room_name,
+            created_at_iso=session.created_at.isoformat() if session.created_at else None,
+        )
+
+
+@app.post("/api/calls/voice-agent/{event_id}/terminate")
+async def terminate_voice_agent(
+    event_id: str = Path(min_length=1, max_length=64),
+    device_id: str | None = Query(default=None),
+):
+    with SessionLocal() as db:
+        event = db.get(EmergencyEvent, event_id)
+        if not event:
+            raise HTTPException(status_code=404, detail="Emergency event not found")
+
+        session = db.scalar(
+            select(VoiceAgentSession).where(
+                and_(
+                    VoiceAgentSession.emergency_event_id == event_id,
+                    VoiceAgentSession.status.in_(["starting", "active"]),
+                )
+            ).order_by(VoiceAgentSession.created_at.desc())
+        )
+        if not session:
+            return {"status": "none", "event_id": event_id, "message": "No active voice agent session found"}
+
+        session.status = "ended"
+        session.ended_at = datetime.now(timezone.utc)
+        db.commit()
+
+        # Notify agent daemon in background
+        agent_url = os.getenv("AGENT_SERVICE_URL", "http://127.0.0.1:8080").rstrip("/")
+        agent_secret = os.getenv("AEGIS_AGENT_SECRET", "aegis_agent_internal_secret_key_64")
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                await client.post(f"{agent_url}/terminate/{event_id}", headers={"X-Aegis-Agent-Secret": agent_secret})
+        except Exception:
+            pass
+
+        # Broadcast signaling to all devices
+        term_event = {
+            "type": "voice_agent_terminated",
+            "emergency_event_id": event.id,
+            "session_id": session.id,
+            "status": "ended",
+        }
+        await signaling_manager.broadcast(term_event)
+
+        # Do NOT mark emergency event as resolved!
+        return {"status": "ended", "event_id": event_id, "message": "Voice agent session terminated"}
+
+
+@app.get("/api/calls/voice-agent/{event_id}/context", response_model=IncidentContextResponse)
+def get_incident_context_endpoint(
+    event_id: str = Path(min_length=1, max_length=64),
+    x_aegis_agent_secret: str | None = Header(None),
+):
+    expected_secret = os.getenv("AEGIS_AGENT_SECRET", "aegis_agent_internal_secret_key_64")
+    if expected_secret and x_aegis_agent_secret and x_aegis_agent_secret != expected_secret:
+        raise HTTPException(status_code=403, detail="Unauthorized agent context access")
+
+    with SessionLocal() as db:
+        event = db.get(EmergencyEvent, event_id)
+        if not event:
+            raise HTTPException(status_code=404, detail="Emergency event not found")
+
+        # Check if any call invitation was accepted
+        accepted_inv = db.scalar(
+            select(CallInvitation).where(
+                and_(
+                    CallInvitation.emergency_event_id == event_id,
+                    CallInvitation.status == "accepted",
+                )
+            ).order_by(CallInvitation.created_at.desc())
+        )
+
+        has_loc = event.latitude is not None and event.longitude is not None
+
+        return IncidentContextResponse(
+            event_id=event.id,
+            status=event.status,
+            created_at_iso=event.created_at.isoformat() if event.created_at else None,
+            trigger_source=event.trigger_source,
+            has_location=has_loc,
+            latitude=event.latitude,
+            longitude=event.longitude,
+            location_accuracy_meters=event.location_accuracy_meters,
+            guardian_acknowledged=bool(accepted_inv is not None),
+            guardian_name=accepted_inv.caller_display_name if accepted_inv else None,
+            responders_dispatched=False,
+            notes=None,
+        )
+
 
 
 # ---------------------------------------------------------
