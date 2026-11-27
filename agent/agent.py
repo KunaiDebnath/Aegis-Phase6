@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 
@@ -16,15 +17,22 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, status
 from pydantic import BaseModel, Field
 import uvicorn
+import httpx
+import openai
 
 import livekit.api as livekit_api
 from livekit import rtc
-from livekit.agents import Agent
+from livekit.agents import Agent, APIConnectOptions, llm as livekit_llm
 from livekit.agents.voice import AgentSession
 import livekit.plugins.openai as openai_plugin
 import livekit.plugins.silero as silero_plugin
 
-from incident_context import fetch_incident_context, build_emergency_system_prompt, IncidentContext
+from incident_context import (
+    fetch_incident_context,
+    build_emergency_system_prompt,
+    get_deterministic_safety_response,
+    IncidentContext,
+)
 
 # Load environment configuration
 load_dotenv()
@@ -50,6 +58,15 @@ class AgentConfig:
         self.livekit_api_secret = os.getenv("LIVEKIT_API_SECRET", "aegis_dev_secret_key_for_livekit_safety_calling_32b")
         self.backend_url = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
         self.agent_secret = os.getenv("AEGIS_AGENT_SECRET", "aegis_agent_internal_secret_key_64")
+
+        # Provider-based LLM configuration ('ollama' or 'openai')
+        self.llm_provider = os.getenv("LLM_PROVIDER", "ollama").lower().strip()
+        self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
+        self.ollama_reasoning_effort = os.getenv("OLLAMA_REASONING_EFFORT", "none")
+        self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "10.0"))
+
+        # Speech Recognition (STT), TTS, and Cloud OpenAI Provider
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
         self.openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
         self.llm_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
@@ -58,6 +75,203 @@ class AgentConfig:
         self.agent_port = int(os.getenv("AGENT_PORT", "8080"))
         self.connect_timeout = float(os.getenv("AGENT_CONNECT_TIMEOUT_SECONDS", "15"))
         self.test_room = os.getenv("AGENT_TEST_ROOM", "emergency-test-room")
+
+
+class SafetyLLMStream(livekit_llm.LLMStream):
+    """
+    Stream implementation providing:
+    1. Instant emission of deterministic factual answers for safety-critical questions.
+    2. Streaming from underlying LLM for general conversation.
+    3. Timeout and error fallback emitting calm emergency reassurance.
+    """
+
+    def __init__(
+        self,
+        llm_instance: livekit_llm.LLM,
+        underlying_stream_fn,
+        chat_ctx: livekit_llm.ChatContext,
+        tools: Optional[list] = None,
+        conn_options: Optional[APIConnectOptions] = None,
+        deterministic_text: Optional[str] = None,
+        timeout_seconds: float = 10.0,
+    ):
+        conn_opts = conn_options if conn_options is not None else APIConnectOptions()
+        super().__init__(
+            llm_instance,
+            chat_ctx=chat_ctx,
+            tools=tools or [],
+            conn_options=conn_opts,
+        )
+        self._underlying_stream_fn = underlying_stream_fn
+        self._deterministic_text = deterministic_text
+        self._timeout_seconds = timeout_seconds
+
+    async def _run(self) -> None:
+        # Layer 1: Deterministic factual response
+        if self._deterministic_text is not None:
+            chunk = livekit_llm.ChatChunk(
+                id=f"det-{uuid.uuid4().hex[:8]}",
+                delta=livekit_llm.ChoiceDelta(role="assistant", content=self._deterministic_text),
+            )
+            self._event_ch.send_nowait(chunk)
+            return
+
+        # Layer 2: General conversation - stream with timeout and fallback
+        try:
+            underlying_stream = self._underlying_stream_fn()
+            async with asyncio.timeout(self._timeout_seconds):
+                async for chunk in underlying_stream:
+                    self._event_ch.send_nowait(chunk)
+        except Exception as e:
+            logger.warning(
+                f"LLM generation failed or timed out ({type(e).__name__}: {e}). "
+                "Delivering safe emergency fallback response."
+            )
+            fallback_text = (
+                "I am here with you. Please stay calm, remain in a safe location, "
+                "and keep this emergency line open."
+            )
+            fallback_chunk = livekit_llm.ChatChunk(
+                id=f"fallback-{uuid.uuid4().hex[:8]}",
+                delta=livekit_llm.ChoiceDelta(role="assistant", content=fallback_text),
+            )
+            self._event_ch.send_nowait(fallback_chunk)
+
+
+class SafetyLLMWrapper(livekit_llm.LLM):
+    """
+    Safety-hardened LLM wrapper for AEGIS emergency calls.
+    Enforces deterministic Python evaluation for all safety-critical queries.
+    """
+
+    def __init__(
+        self,
+        underlying_llm: livekit_llm.LLM,
+        incident_context: Optional[IncidentContext] = None,
+        timeout_seconds: float = 10.0,
+    ):
+        super().__init__()
+        self._underlying_llm = underlying_llm
+        self._incident_context = incident_context
+        self._timeout_seconds = timeout_seconds
+
+    def update_incident_context(self, ctx: IncidentContext):
+        self._incident_context = ctx
+
+    def chat(
+        self,
+        *,
+        chat_ctx: livekit_llm.ChatContext,
+        tools: Optional[list] = None,
+        conn_options: Optional[APIConnectOptions] = None,
+        **kwargs,
+    ) -> livekit_llm.LLMStream:
+        last_user_text = None
+        for msg in reversed(chat_ctx.messages()):
+            if msg.role == "user":
+                last_user_text = msg.text_content
+                break
+
+        det_response = None
+        if last_user_text and self._incident_context:
+            det_response = get_deterministic_safety_response(last_user_text, self._incident_context)
+            if det_response:
+                logger.info(
+                    "Safety-critical query detected; answered via deterministic factual logic."
+                )
+
+        def get_stream():
+            opts = conn_options if conn_options is not None else APIConnectOptions()
+            return self._underlying_llm.chat(
+                chat_ctx=chat_ctx,
+                tools=tools,
+                conn_options=opts,
+                **kwargs,
+            )
+
+        return SafetyLLMStream(
+            llm_instance=self,
+            underlying_stream_fn=get_stream,
+            chat_ctx=chat_ctx,
+            tools=tools,
+            conn_options=conn_options,
+            deterministic_text=det_response,
+            timeout_seconds=self._timeout_seconds,
+        )
+
+
+def create_llm_provider(
+    config: AgentConfig,
+    incident_context: Optional[IncidentContext] = None,
+) -> Optional[livekit_llm.LLM]:
+    """
+    Factory creating the configured LLM provider ('ollama' or 'openai'),
+    wrapped with the AEGIS safety and deterministic evaluation layer.
+    """
+    provider = config.llm_provider.lower().strip()
+
+    if provider == "ollama":
+        clean_base = config.ollama_base_url.rstrip("/")
+        if not clean_base.endswith("/v1"):
+            clean_base += "/v1"
+
+        logger.info(
+            f"Initializing Ollama LLM provider (model='{config.ollama_model}', "
+            f"base_url='{clean_base}', reasoning_effort='{config.ollama_reasoning_effort}', "
+            f"timeout={config.llm_timeout_seconds}s)"
+        )
+        try:
+            custom_client = openai.AsyncOpenAI(
+                base_url=clean_base,
+                api_key="ollama",
+                timeout=httpx.Timeout(config.llm_timeout_seconds),
+            )
+            raw_llm = openai_plugin.LLM.with_ollama(
+                model=config.ollama_model,
+                base_url=clean_base,
+                client=custom_client,
+                reasoning_effort=config.ollama_reasoning_effort,
+                temperature=0.2,
+            )
+            return SafetyLLMWrapper(
+                underlying_llm=raw_llm,
+                incident_context=incident_context,
+                timeout_seconds=config.llm_timeout_seconds,
+            )
+        except Exception as e:
+            logger.warning(f"Could not initialize Ollama LLM provider: {e}")
+            return None
+
+    elif provider == "openai":
+        has_api_key = bool(config.openai_api_key and config.openai_api_key.strip() != "mock")
+        if not has_api_key:
+            logger.warning("OpenAI LLM provider selected but OPENAI_API_KEY is not configured or mock.")
+            return None
+
+        logger.info(f"Initializing OpenAI LLM provider (model='{config.llm_model}')")
+        try:
+            custom_client = openai.AsyncOpenAI(
+                api_key=config.openai_api_key,
+                base_url=config.openai_base_url,
+                timeout=httpx.Timeout(config.llm_timeout_seconds),
+            )
+            raw_llm = openai_plugin.LLM(
+                model=config.llm_model,
+                base_url=config.openai_base_url,
+                client=custom_client,
+            )
+            return SafetyLLMWrapper(
+                underlying_llm=raw_llm,
+                incident_context=incident_context,
+                timeout_seconds=config.llm_timeout_seconds,
+            )
+        except Exception as e:
+            logger.warning(f"Could not initialize OpenAI LLM provider: {e}")
+            return None
+
+    else:
+        logger.error(f"Unsupported LLM provider '{provider}'. Expected 'ollama' or 'openai'.")
+        return None
 
 
 def generate_agent_token(
@@ -156,24 +370,29 @@ class ActiveVoiceSession:
             raise
 
         # 4. Initialize Voice Pipeline (STT, LLM, TTS, VAD)
-        # Use OpenAI plugin if API key available; otherwise fallback cleanly
+        # Load Silero VAD
+        vad = None
+        try:
+            vad = silero_plugin.VAD.load()
+            logger.info("Silero VAD loaded successfully.")
+        except Exception as e:
+            logger.warning(f"Could not load Silero VAD: {e}")
+
+        # Initialize LLM via configured provider (Ollama or OpenAI) with safety wrapper
+        llm = create_llm_provider(self.config, self.incident_context)
+
+        # Initialize STT and TTS if OpenAI credentials are configured
+        stt, tts = None, None
         has_api_key = bool(self.config.openai_api_key and self.config.openai_api_key.strip() != "mock")
         if has_api_key:
             try:
-                vad = silero_plugin.VAD.load()
                 stt = openai_plugin.STT()
-                llm = openai_plugin.LLM(
-                    model=self.config.llm_model,
-                    base_url=self.config.openai_base_url,
-                )
                 tts = openai_plugin.TTS(voice=self.config.tts_voice)
-                logger.info("LiveKit OpenAI & Silero voice pipeline initialized successfully.")
+                logger.info("OpenAI STT and TTS initialized successfully.")
             except Exception as e:
-                logger.warning(f"Could not initialize live voice pipeline: {e}. Running in standby mode.")
-                vad, stt, llm, tts = None, None, None, None
+                logger.warning(f"Could not initialize OpenAI STT/TTS: {e}")
         else:
-            logger.info("Running in development/standby mode (OPENAI_API_KEY not configured or set to mock).")
-            vad, stt, llm, tts = None, None, None, None
+            logger.info("OpenAI STT/TTS running in standby mode (OPENAI_API_KEY not configured or set to mock).")
 
         # 5. Create AgentSession and deliver initial greeting
         agent = Agent(instructions=system_instructions)
@@ -250,6 +469,8 @@ def health_check():
     return {
         "status": "healthy",
         "service": "aegis-voice-agent",
+        "llm_provider": config.llm_provider,
+        "llm_model": config.ollama_model if config.llm_provider == "ollama" else config.llm_model,
         "active_sessions_count": len(active_sessions),
         "livekit_url": config.livekit_url,
     }
