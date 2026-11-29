@@ -27,6 +27,7 @@ from agent import (
     app,
     generate_agent_token,
     create_llm_provider,
+    create_realtime_llm_provider,
     INITIAL_GREETING,
     AgentConfig,
     active_sessions,
@@ -35,6 +36,7 @@ from agent import (
     SafetyLLMStream,
 )
 from livekit.agents import llm as livekit_llm, APIConnectOptions
+import livekit.plugins.google as google_plugin
 import livekit.plugins.silero as silero_plugin
 import livekit.plugins.openai as openai_plugin
 
@@ -74,7 +76,7 @@ class TestAegisVoiceAgent(unittest.IsolatedAsyncioTestCase):
 
     def test_initial_greeting_content(self):
         self.assertIn("AEGIS Emergency Assistant", INITIAL_GREETING)
-        self.assertIn("emergency voice session", INITIAL_GREETING)
+        self.assertIn("speaking on behalf of the user", INITIAL_GREETING)
         self.assertIn("assist", INITIAL_GREETING)
         self.assertNotIn("police", INITIAL_GREETING.lower())
         self.assertNotIn("ambulance", INITIAL_GREETING.lower())
@@ -426,7 +428,74 @@ class TestAegisVoiceAgent(unittest.IsolatedAsyncioTestCase):
             room_name="emergency-test-init",
             config=self.config,
         )
-        self.assertEqual(session.config.llm_provider, "ollama")
+        self.assertIn(session.config.llm_provider, ("gemini_realtime", "ollama", "openai"))
+
+    def test_12_gemini_realtime_initialization(self):
+        """12. Test Gemini Live RealtimeModel initialization and placeholder key guard."""
+        self.config.llm_provider = "gemini_realtime"
+
+        # Placeholder key returns None gracefully
+        self.config.gemini_api_key = "your_gemini_api_key_here"
+        self.assertIsNone(create_realtime_llm_provider(self.config, "Emergency instructions"))
+
+        # Configured key initializes Google RealtimeModel
+        self.config.gemini_api_key = "AIzaSyTestFakeKey12345"
+        rt_model = create_realtime_llm_provider(self.config, "Emergency instructions")
+        self.assertIsNotNone(rt_model)
+        self.assertIsInstance(rt_model, google_plugin.realtime.RealtimeModel)
+
+    async def test_13_gemini_realtime_session_awaits_start_and_greets(self):
+        """13. Test Gemini Realtime ActiveVoiceSession awaits AgentSession.start and triggers greeting."""
+        self.config.llm_provider = "gemini_realtime"
+        self.config.gemini_api_key = "AIzaSyTestFakeKey12345"
+        session = ActiveVoiceSession(
+            event_id="test-gemini-session",
+            room_name="emergency-test-gemini",
+            config=self.config,
+        )
+
+        mock_room = MagicMock()
+        mock_room.connect = AsyncMock()
+        mock_room.disconnect = AsyncMock()
+        mock_room.on = MagicMock()
+        mock_room.remote_participants = {"phone-b": MagicMock()}
+
+        mock_agent_session = MagicMock()
+        mock_agent_session.start = AsyncMock()
+        mock_agent_session.generate_reply = MagicMock()
+        mock_agent_session.aclose = AsyncMock()
+        mock_agent_session.interrupt = MagicMock()
+        mock_agent_session.input = MagicMock()
+        mock_agent_session.output = MagicMock()
+
+        with patch("livekit.rtc.Room", return_value=mock_room), \
+             patch("agent.fetch_incident_context", new_callable=AsyncMock) as mock_fetch, \
+             patch("agent.AgentSession", return_value=mock_agent_session):
+            mock_fetch.return_value = IncidentContext(event_id="test-gemini-session")
+            await session.start(token="mock-token-gemini")
+
+            self.assertTrue(session.is_running)
+            mock_agent_session.start.assert_awaited_once()
+            _, start_kwargs = mock_agent_session.start.call_args
+            self.assertEqual(start_kwargs["room_options"].participant_identity, "phone-b")
+            mock_agent_session.generate_reply.assert_called_once()
+            _, kwargs = mock_agent_session.generate_reply.call_args
+            self.assertIn(INITIAL_GREETING, kwargs.get("instructions", ""))
+
+            # Test AI proxy pause and resume
+            session.set_ai_proxy_enabled(False)
+            self.assertFalse(session.ai_proxy_enabled)
+            mock_agent_session.interrupt.assert_called_once()
+            mock_agent_session.input.set_audio_enabled.assert_called_with(False)
+            mock_agent_session.output.set_audio_enabled.assert_called_with(False)
+
+            session.set_ai_proxy_enabled(True)
+            self.assertTrue(session.ai_proxy_enabled)
+            mock_agent_session.input.set_audio_enabled.assert_called_with(True)
+            mock_agent_session.output.set_audio_enabled.assert_called_with(True)
+
+            await session.stop()
+            self.assertFalse(session.is_running)
 
 
 if __name__ == "__main__":

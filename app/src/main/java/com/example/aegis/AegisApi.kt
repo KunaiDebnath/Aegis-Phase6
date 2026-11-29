@@ -258,7 +258,7 @@ interface AegisApi {
 object AegisApiClient {
 
     // Default laptop Wi-Fi IPv4 address.
-    const val DEFAULT_BASE_URL = "http://192.168.1.4:8000/"
+    const val DEFAULT_BASE_URL = "https://fig-waters-carry-harbour.trycloudflare.com"
 
     @Volatile
     private var currentBaseUrl: String = DEFAULT_BASE_URL
@@ -285,9 +285,9 @@ object AegisApiClient {
 
     fun buildRetrofit(url: String): AegisApi {
         val okHttpClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .build()
 
         return Retrofit.Builder()

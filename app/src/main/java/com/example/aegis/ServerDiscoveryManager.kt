@@ -96,7 +96,8 @@ object ServerDiscoveryManager {
                         statusMessage.value = "Locating AEGIS safety server on Wi-Fi..."
                     }
 
-                    // --- Tier 1: Fast Cached Endpoint Validation ---
+                    // --- Tier 1: Fast Cached & Default Endpoint Validation ---
+                    val defaultUrl = AegisApiClient.DEFAULT_BASE_URL
                     if (!forceFullDiscovery) {
                         val cachedUrl = AegisPreferences.getBaseUrl(appContext)
                         if (cachedUrl.isNotBlank()) {
@@ -106,9 +107,22 @@ object ServerDiscoveryManager {
                             }
                             val verified = validateServerEndpoint(cachedUrl)
                             if (verified != null) {
-                                adoptDiscoveredServer(appContext, verified)
+                                adoptDiscoveredServer(appContext, verified, cachedUrl)
                                 return@withLock
                             }
+                        }
+                    }
+
+                    // Always try compiled DEFAULT_BASE_URL (e.g. Cloudflare Tunnel) if cached URL failed or was forced
+                    if (defaultUrl.isNotBlank()) {
+                        withContext(Dispatchers.Main) {
+                            state.value = DiscoveryState.VALIDATING
+                            statusMessage.value = "Testing default server: $defaultUrl"
+                        }
+                        val verifiedDefault = validateServerEndpoint(defaultUrl)
+                        if (verifiedDefault != null) {
+                            adoptDiscoveredServer(appContext, verifiedDefault, defaultUrl)
+                            return@withLock
                         }
                     }
 
@@ -344,8 +358,17 @@ object ServerDiscoveryManager {
     /**
      * Adopts and applies the validated server endpoint across the app.
      */
-    private suspend fun adoptDiscoveredServer(context: Context, server: ServerDiscoveryResponse) {
-        val targetUrl = if (server.api_base_url.endsWith("/")) server.api_base_url else "${server.api_base_url}/"
+    private suspend fun adoptDiscoveredServer(
+        context: Context,
+        server: ServerDiscoveryResponse,
+        overrideUrl: String? = null
+    ) {
+        val rawTarget = if (!overrideUrl.isNullOrBlank() && overrideUrl.startsWith("https://", ignoreCase = true)) {
+            overrideUrl
+        } else {
+            server.api_base_url
+        }
+        val targetUrl = if (rawTarget.endsWith("/")) rawTarget else "$rawTarget/"
         Log.i(TAG, "Adopting verified AEGIS server: $targetUrl (LiveKit: ${server.livekit_url})")
 
         // Update preferences and API client singleton
@@ -363,8 +386,9 @@ object ServerDiscoveryManager {
         // Reconnect signaling client and sync FCM token on the new endpoint
         try {
             CallSignalingClient.syncFcmToken()
+            CallSignalingClient.reconnectIfStarted()
         } catch (e: Exception) {
-            Log.w(TAG, "FCM token sync after discovery: ${e.message}")
+            Log.w(TAG, "Signaling/FCM sync after discovery: ${e.message}")
         }
     }
 

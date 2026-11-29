@@ -1048,7 +1048,22 @@ async def create_call_invitation(request: CreateInvitationRequest):
                     "message": "Call invitation already accepted and active",
                 }
             elif existing_inv.expires_at > now:
-                # Still pending and active - return existing invitation
+                # Still pending and active - re-push over WebSocket in case recipient missed it
+                retry_payload = {
+                    "type": "incoming_call_invitation",
+                    "invitation_id": existing_inv.id,
+                    "emergency_event_id": existing_inv.emergency_event_id,
+                    "caller_device_id": existing_inv.caller_device_id,
+                    "caller_display_name": existing_inv.caller_display_name,
+                    "created_at": existing_inv.created_at.isoformat(),
+                    "expires_at": existing_inv.expires_at.isoformat(),
+                    "status": "pending",
+                }
+                ws_delivered = await signaling_manager.send_to_device(recipient, retry_payload)
+                logger.info(
+                    f"Active invitation {existing_inv.id} re-dispatched: caller={caller} -> recipient={recipient}, "
+                    f"ws_delivered={ws_delivered}, connected_devices={signaling_manager.connected_device_ids()}"
+                )
                 return {
                     "id": existing_inv.id,
                     "emergency_event_id": existing_inv.emergency_event_id,
@@ -1093,7 +1108,16 @@ async def create_call_invitation(request: CreateInvitationRequest):
             "expires_at": invitation.expires_at.isoformat(),
             "status": "pending",
         }
-        await signaling_manager.send_to_device(recipient, signaling_payload)
+        ws_delivered = await signaling_manager.send_to_device(recipient, signaling_payload)
+        if not ws_delivered:
+            logger.warning(
+                f"WebSocket signaling NOT delivered for invitation {invitation.id}: "
+                f"recipient='{recipient}' is not connected. connected_devices={signaling_manager.connected_device_ids()}"
+            )
+        else:
+            logger.info(
+                f"WebSocket signaling delivered for invitation {invitation.id}: caller='{caller}' -> recipient='{recipient}'"
+            )
 
         # 7. Deliver signaling via FCM if token registered
         reg = db.get(DeviceRegistration, recipient)

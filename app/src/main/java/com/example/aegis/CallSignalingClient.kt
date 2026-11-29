@@ -150,6 +150,12 @@ object CallSignalingClient {
         }
     }
 
+    fun reconnectIfStarted() {
+        if (isStarted) {
+            connect(currentDeviceId.value)
+        }
+    }
+
     fun connect(deviceId: String = currentDeviceId.value) {
         reconnectJob?.cancel()
         if (webSocket != null) {
@@ -406,23 +412,34 @@ object CallSignalingClient {
         onResult: ((Boolean, String?) -> Unit)? = null
     ) {
         scope.launch {
+            val previousInv = activeIncomingInvitation.value
             try {
                 // Cancel notification and stop expiry timer immediately
                 expiryJob?.cancel()
                 EmergencyCallNotificationManager.cancelNotification(context, invitationId)
-                activeIncomingInvitation.value = null
 
+                val req = AnswerInvitationRequest(
+                    device_id = deviceId,
+                    participant_name = displayName
+                )
                 val response = withContext(Dispatchers.IO) {
-                    AegisApiClient.api.answerInvitation(
-                        id = invitationId,
-                        request = AnswerInvitationRequest(
-                            device_id = deviceId,
-                            participant_name = displayName
-                        )
-                    )
+                    try {
+                        AegisApiClient.api.answerInvitation(id = invitationId, request = req)
+                    } catch (netErr: Exception) {
+                        val defaultUrl = AegisApiClient.DEFAULT_BASE_URL
+                        if (defaultUrl.isNotBlank() && AegisApiClient.baseUrl != defaultUrl) {
+                            Log.w(TAG, "Answer failed on ${AegisApiClient.baseUrl} (${netErr.message}); retrying on $defaultUrl")
+                            AegisApiClient.baseUrl = defaultUrl
+                            AegisPreferences.setBaseUrl(context.applicationContext, defaultUrl)
+                            AegisApiClient.api.answerInvitation(id = invitationId, request = req)
+                        } else {
+                            throw netErr
+                        }
+                    }
                 }
 
                 if (response.isSuccessful && response.body() != null) {
+                    activeIncomingInvitation.value = null
                     val body = response.body()!!
                     Log.i(TAG, "Invitation answered successfully. Room: ${body.room_name}")
 
@@ -442,11 +459,15 @@ object CallSignalingClient {
                     )
                     onResult?.invoke(true, null)
                 } else {
+                    activeIncomingInvitation.value = null
                     val err = response.errorBody()?.string() ?: "Answer failed (HTTP ${response.code()})"
                     Log.e(TAG, "Failed to answer invitation: $err")
                     onResult?.invoke(false, err)
                 }
             } catch (e: Exception) {
+                if (activeIncomingInvitation.value == null && previousInv?.invitationId == invitationId) {
+                    activeIncomingInvitation.value = previousInv
+                }
                 Log.e(TAG, "Exception answering invitation: ${e.message}", e)
                 onResult?.invoke(false, e.message ?: "Network error")
             }

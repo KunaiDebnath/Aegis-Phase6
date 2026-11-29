@@ -6,6 +6,7 @@ responses using verified backend incident context, and synthesizes calm emergenc
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -23,7 +24,8 @@ import openai
 import livekit.api as livekit_api
 from livekit import rtc
 from livekit.agents import Agent, APIConnectOptions, llm as livekit_llm
-from livekit.agents.voice import AgentSession
+from livekit.agents.voice import AgentSession, room_io
+import livekit.plugins.google as google_plugin
 import livekit.plugins.openai as openai_plugin
 import livekit.plugins.silero as silero_plugin
 
@@ -46,8 +48,8 @@ logging.basicConfig(
 logger = logging.getLogger("aegis_agent")
 
 INITIAL_GREETING = (
-    "This is the AEGIS Emergency Assistant. I have joined your emergency voice session. "
-    "How can I assist you right now?"
+    "This is the AEGIS Emergency Assistant speaking on behalf of the user. "
+    "They triggered an emergency alert. How can I assist you right now?"
 )
 
 
@@ -59,8 +61,16 @@ class AgentConfig:
         self.backend_url = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
         self.agent_secret = os.getenv("AEGIS_AGENT_SECRET", "aegis_agent_internal_secret_key_64")
 
-        # Provider-based LLM configuration ('ollama' or 'openai')
-        self.llm_provider = os.getenv("LLM_PROVIDER", "ollama").lower().strip()
+        # Provider-based LLM configuration ('gemini_realtime', 'ollama', or 'openai')
+        self.llm_provider = os.getenv("LLM_PROVIDER", "gemini_realtime").lower().strip()
+        self.gemini_api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        self.gemini_realtime_model = os.getenv(
+            "GEMINI_REALTIME_MODEL",
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+        ).strip()
+        self.gemini_api_version = os.getenv("GEMINI_API_VERSION", "v1alpha").strip()
+        self.gemini_voice = os.getenv("GEMINI_VOICE", "Puck").strip()
+
         self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
         self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
         self.ollama_reasoning_effort = os.getenv("OLLAMA_REASONING_EFFORT", "none")
@@ -270,7 +280,47 @@ def create_llm_provider(
             return None
 
     else:
-        logger.error(f"Unsupported LLM provider '{provider}'. Expected 'ollama' or 'openai'.")
+        logger.error(f"Unsupported LLM provider '{provider}'. Expected 'gemini_realtime', 'ollama', or 'openai'.")
+        return None
+
+
+def _is_valid_api_key(key: str, *placeholders: str) -> bool:
+    clean = (key or "").strip()
+    if not clean:
+        return False
+    return clean.lower() not in {"mock", *(p.lower() for p in placeholders)}
+
+
+def create_realtime_llm_provider(
+    config: AgentConfig,
+    system_instructions: str = "",
+) -> Optional[livekit_llm.RealtimeModel]:
+    """
+    Factory creating the Google AI Studio Gemini Live RealtimeModel for
+    end-to-end audio-in, reasoning, and audio-out using only GEMINI_API_KEY.
+    """
+    if not _is_valid_api_key(config.gemini_api_key, "your_gemini_api_key_here"):
+        logger.warning(
+            "Gemini Realtime provider selected but GEMINI_API_KEY is not configured or still a placeholder."
+        )
+        return None
+
+    logger.info(
+        f"Initializing Gemini Live RealtimeModel (model='{config.gemini_realtime_model}', "
+        f"voice='{config.gemini_voice}')"
+    )
+    try:
+        return google_plugin.realtime.RealtimeModel(
+            model=config.gemini_realtime_model,
+            api_key=config.gemini_api_key,
+            api_version=config.gemini_api_version,
+            voice=config.gemini_voice,
+            instructions=system_instructions,
+            temperature=0.2,
+            vertexai=False,
+        )
+    except Exception as e:
+        logger.warning(f"Could not initialize Gemini Live RealtimeModel: {e}")
         return None
 
 
@@ -312,6 +362,49 @@ class ActiveVoiceSession:
         self.is_running = False
         self.joined_at = datetime.now(timezone.utc)
         self.incident_context: Optional[IncidentContext] = None
+        self.ai_proxy_enabled = True
+        self._greeting_sent = False
+
+    def set_ai_proxy_enabled(self, enabled: bool):
+        """Pauses or resumes the AI assistant when Phone A toggles Speak Myself vs AI Speaks for Me."""
+        self.ai_proxy_enabled = enabled
+        if not self.session:
+            return
+        if not enabled:
+            try:
+                self.session.interrupt()
+            except Exception:
+                pass
+            try:
+                self.session.input.set_audio_enabled(False)
+                self.session.output.set_audio_enabled(False)
+            except Exception as e:
+                logger.debug(f"Could not pause session audio: {e}")
+            logger.info(f"[{self.room_name}] AI proxy PAUSED: Phone A switched to Speak Myself mode.")
+        else:
+            try:
+                self.session.input.set_audio_enabled(True)
+                self.session.output.set_audio_enabled(True)
+            except Exception as e:
+                logger.debug(f"Could not resume session audio: {e}")
+            logger.info(f"[{self.room_name}] AI proxy RESUMED: AI speaking on behalf of Phone A.")
+
+    def _maybe_deliver_initial_greeting(self):
+        if self._greeting_sent or not self.session or not self.ai_proxy_enabled:
+            return
+        self._greeting_sent = True
+        try:
+            if self.config.llm_provider == "gemini_realtime":
+                logger.info("Delivering initial emergency greeting to Phone B via Gemini Live...")
+                self.session.generate_reply(
+                    instructions=f"Speak this exact emergency greeting calmly and concisely: {INITIAL_GREETING}",
+                    allow_interruptions=True,
+                )
+            else:
+                logger.info("Delivering initial emergency greeting to Phone B...")
+                self.session.say(INITIAL_GREETING, allow_interruptions=True)
+        except Exception as e:
+            logger.warning(f"Error speaking initial greeting: {e}")
 
     async def start(self, token: Optional[str] = None):
         logger.info(f"Starting voice agent session for event '{self.event_id}' in room '{self.room_name}'")
@@ -340,6 +433,17 @@ class ActiveVoiceSession:
         def on_participant_connected(participant: rtc.RemoteParticipant):
             p_name = participant.name or participant.identity or "Participant"
             logger.info(f"[{self.room_name}] Participant joined: {p_name} ({participant.identity})")
+            if participant.identity == "phone-b":
+                self._maybe_deliver_initial_greeting()
+
+        @self.room.on("data_received")
+        def on_data_received(packet: rtc.DataPacket):
+            try:
+                payload = json.loads(packet.data.decode("utf-8"))
+                if payload.get("type") == "ai_proxy_mode":
+                    self.set_ai_proxy_enabled(bool(payload.get("enabled", True)))
+            except Exception as e:
+                logger.debug(f"Ignored non-control data packet: {e}")
 
         @self.room.on("participant_disconnected")
         def on_participant_disconnected(participant: rtc.RemoteParticipant):
@@ -369,8 +473,7 @@ class ActiveVoiceSession:
                 await self.room.disconnect()
             raise
 
-        # 4. Initialize Voice Pipeline (STT, LLM, TTS, VAD)
-        # Load Silero VAD
+        # 4. Initialize Voice Pipeline & Create AgentSession
         vad = None
         try:
             vad = silero_plugin.VAD.load()
@@ -378,40 +481,54 @@ class ActiveVoiceSession:
         except Exception as e:
             logger.warning(f"Could not load Silero VAD: {e}")
 
-        # Initialize LLM via configured provider (Ollama or OpenAI) with safety wrapper
-        llm = create_llm_provider(self.config, self.incident_context)
-
-        # Initialize STT and TTS if OpenAI credentials are configured
-        stt, tts = None, None
-        has_api_key = bool(self.config.openai_api_key and self.config.openai_api_key.strip() != "mock")
-        if has_api_key:
-            try:
-                stt = openai_plugin.STT()
-                tts = openai_plugin.TTS(voice=self.config.tts_voice)
-                logger.info("OpenAI STT and TTS initialized successfully.")
-            except Exception as e:
-                logger.warning(f"Could not initialize OpenAI STT/TTS: {e}")
-        else:
-            logger.info("OpenAI STT/TTS running in standby mode (OPENAI_API_KEY not configured or set to mock).")
-
-        # 5. Create AgentSession and deliver initial greeting
         agent = Agent(instructions=system_instructions)
-        if stt and llm and tts and vad:
-            self.session = AgentSession(
-                stt=stt,
-                llm=llm,
-                tts=tts,
-                vad=vad,
-            )
-            self.session.start(agent, room=self.room)
-            # Automatic calm emergency greeting
-            try:
-                logger.info("Delivering initial emergency greeting to room...")
-                self.session.say(INITIAL_GREETING, allow_interruptions=True)
-            except Exception as e:
-                logger.warning(f"Error speaking initial greeting: {e}")
+
+        target_room_options = room_io.RoomOptions(participant_identity="phone-b")
+
+        if self.config.llm_provider == "gemini_realtime":
+            realtime_llm = create_realtime_llm_provider(self.config, system_instructions)
+            if realtime_llm:
+                self.session = AgentSession(
+                    llm=realtime_llm,
+                    vad=vad,
+                )
+                await self.session.start(agent, room=self.room, room_options=target_room_options)
+                if not self.ai_proxy_enabled:
+                    self.set_ai_proxy_enabled(False)
+                elif "phone-b" in (self.room.remote_participants or {}):
+                    self._maybe_deliver_initial_greeting()
+            else:
+                logger.info("Gemini Live running in standby mode (GEMINI_API_KEY not configured).")
         else:
-            logger.info("Agent joined room and is active on room WebRTC bus.")
+            # Cascaded STT -> LLM -> TTS pipeline (Ollama or OpenAI)
+            llm = create_llm_provider(self.config, self.incident_context)
+
+            stt, tts = None, None
+            has_api_key = _is_valid_api_key(self.config.openai_api_key, "your_openai_or_compatible_api_key_here")
+            if has_api_key:
+                try:
+                    stt = openai_plugin.STT()
+                    tts = openai_plugin.TTS(voice=self.config.tts_voice)
+                    logger.info("OpenAI STT and TTS initialized successfully.")
+                except Exception as e:
+                    logger.warning(f"Could not initialize OpenAI STT/TTS: {e}")
+            else:
+                logger.info("OpenAI STT/TTS running in standby mode (OPENAI_API_KEY not configured or set to mock).")
+
+            if stt and llm and tts and vad:
+                self.session = AgentSession(
+                    stt=stt,
+                    llm=llm,
+                    tts=tts,
+                    vad=vad,
+                )
+                await self.session.start(agent, room=self.room, room_options=target_room_options)
+                if not self.ai_proxy_enabled:
+                    self.set_ai_proxy_enabled(False)
+                elif "phone-b" in (self.room.remote_participants or {}):
+                    self._maybe_deliver_initial_greeting()
+            else:
+                logger.info("Agent joined room and is active on room WebRTC bus.")
 
     async def stop(self):
         """Stops the voice session and releases room resources cleanly."""
@@ -466,11 +583,18 @@ class DispatchResponse(BaseModel):
 
 @app.get("/health")
 def health_check():
+    if config.llm_provider == "gemini_realtime":
+        active_model = config.gemini_realtime_model
+    elif config.llm_provider == "ollama":
+        active_model = config.ollama_model
+    else:
+        active_model = config.llm_model
+
     return {
         "status": "healthy",
         "service": "aegis-voice-agent",
         "llm_provider": config.llm_provider,
-        "llm_model": config.ollama_model if config.llm_provider == "ollama" else config.llm_model,
+        "llm_model": active_model,
         "active_sessions_count": len(active_sessions),
         "livekit_url": config.livekit_url,
     }

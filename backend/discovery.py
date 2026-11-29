@@ -1,4 +1,5 @@
 import logging
+import os
 import socket
 import json
 import threading
@@ -65,14 +66,26 @@ class AegisServiceAdvertiser:
         self._udp_socket: socket.socket | None = None
 
     def get_discovery_payload(self) -> Dict[str, Any]:
+        public_api_url = os.getenv("PUBLIC_API_URL", "").strip()
+        if public_api_url:
+            api_base_url = public_api_url if public_api_url.endswith("/") else f"{public_api_url}/"
+        else:
+            api_base_url = f"http://{self.lan_ip}:{self.api_port}/"
+
+        configured_livekit = os.getenv("LIVEKIT_URL", "").strip()
+        if configured_livekit and configured_livekit.lower() != "auto":
+            livekit_url = configured_livekit
+        else:
+            livekit_url = f"ws://{self.lan_ip}:{self.livekit_port}"
+
         return {
             "service": "aegis",
             "status": "healthy",
             "server_name": "AEGIS Safety Server",
             "lan_ip": self.lan_ip,
             "api_port": self.api_port,
-            "api_base_url": f"http://{self.lan_ip}:{self.api_port}/",
-            "livekit_url": f"ws://{self.lan_ip}:{self.livekit_port}",
+            "api_base_url": api_base_url,
+            "livekit_url": livekit_url,
             "livekit_port": self.livekit_port,
             "version": "1.0",
         }

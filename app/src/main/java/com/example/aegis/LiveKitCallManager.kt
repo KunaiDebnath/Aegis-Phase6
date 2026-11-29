@@ -12,6 +12,7 @@ import io.livekit.android.events.collect
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.participant.RemoteParticipant
+import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.Track
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +62,7 @@ object LiveKitCallManager {
     val currentIdentity = mutableStateOf<String?>(null)
     val isAgentInRoom = mutableStateOf(false)
     val agentStatusMessage = mutableStateOf("AI Assistant: Standby")
+    val isAiProxyEnabled = mutableStateOf(true)
 
     val isCallActive: Boolean
         get() = callState.value == CallState.CONNECTING ||
@@ -114,6 +116,7 @@ object LiveKitCallManager {
 
         activeEventId.value = canonicalEventId
         currentIdentity.value = deviceId
+        isAiProxyEnabled.value = true
         callState.value = CallState.REQUESTING_TOKEN
         callStatusMessage.value = "Requesting authorized LiveKit call token..."
         remoteParticipantIdentity.value = null
@@ -240,6 +243,10 @@ object LiveKitCallManager {
 
         val room = LiveKit.create(appCtx)
         activeRoom = room
+        val isRequester = !deviceId.equals("phone-b", ignoreCase = true)
+        if (isRequester && isAiProxyEnabled.value) {
+            applyStealthAudioOutput(room, silent = true)
+        }
 
         // 4. Observe room events
         eventsJob?.cancel()
@@ -263,16 +270,27 @@ object LiveKitCallManager {
         )
         Log.i(TAG, "LiveKit room.connect() completed.")
 
-        // 6. Ensure exactly one local microphone track is created and published
+        // 6. Configure initial microphone & speaker state:
+        // Phone A starts in silent "AI Speaks for Me" mode (mic muted + speaker silent)
+        // so neither the AI voice nor Phone B's voice alerts anyone near Phone A.
+        // Phone B always starts with mic and speaker active.
+        val shouldStartSilent = isRequester && isAiProxyEnabled.value
+        if (shouldStartSilent) {
+            applyStealthAudioOutput(room, silent = true)
+        }
         try {
-            Log.d(TAG, "Creating and publishing local microphone track...")
-            room.localParticipant.setMicrophoneEnabled(true)
-            isMicMuted.value = false
+            Log.d(TAG, "Configuring local microphone (startMuted=$shouldStartSilent)...")
+            room.localParticipant.setMicrophoneEnabled(!shouldStartSilent)
+            isMicMuted.value = shouldStartSilent
             val trackSid = room.localParticipant.audioTrackPublications.firstOrNull()?.first?.sid ?: "local_audio_track"
-            Log.i(TAG, "LiveKit microphone track created. Local microphone track published: $trackSid. Local microphone mute state: false.")
+            Log.i(TAG, "LiveKit microphone configured: sid=$trackSid, muted=$shouldStartSilent, stealthAudio=$shouldStartSilent")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to enable local microphone: ${e.message}", e)
+            Log.e(TAG, "Failed to configure local microphone: ${e.message}", e)
             callStatusMessage.value = "Connected, but microphone could not be enabled: ${e.message}"
+        }
+
+        if (isRequester) {
+            publishAiProxyState(room, isAiProxyEnabled.value)
         }
 
         updateParticipantState(room)
@@ -311,6 +329,13 @@ object LiveKitCallManager {
                 val kind = event.track.kind
                 val pId = event.participant.identity?.value ?: "user"
                 Log.i(TAG, "Remote audio track received and subscribed: sid=${event.track.sid}, kind=$kind, participant=$pId")
+                val isRequester = currentIdentity.value?.equals("phone-b", ignoreCase = true) == false
+                val remoteAudioTrack = event.track as? RemoteAudioTrack
+                if (isRequester && isAiProxyEnabled.value && remoteAudioTrack != null) {
+                    remoteAudioTrack.setVolume(0.0)
+                    room.setSpeakerMute(true)
+                    Log.i(TAG, "Stealth mode active: muted remote audio track from $pId on Phone A")
+                }
                 updateParticipantState(room)
             }
             is RoomEvent.TrackMuted -> {
@@ -386,8 +411,16 @@ object LiveKitCallManager {
             }
         }
 
+        val wasAgentInRoom = isAgentInRoom.value
         isAgentInRoom.value = foundAgent
-        agentStatusMessage.value = if (foundAgent) "AI Safety Assistant: Active in call" else "AI Safety Assistant: Standby"
+        agentStatusMessage.value = when {
+            !foundAgent -> "AI Assistant: Standby"
+            isAiProxyEnabled.value -> "AI Safety Assistant: Speaking for Phone A"
+            else -> "AI Safety Assistant: Paused (You speak)"
+        }
+        if (foundAgent && !wasAgentInRoom && currentIdentity.value?.equals("phone-b", ignoreCase = true) == false) {
+            publishAiProxyState(room, isAiProxyEnabled.value)
+        }
 
         if (humanRemote != null) {
             val idStr = humanRemote.identity?.value ?: humanRemote.sid?.value ?: "user"
@@ -407,6 +440,62 @@ object LiveKitCallManager {
             remoteParticipantName.value = null
             callState.value = CallState.WAITING_FOR_PARTICIPANT
             callStatusMessage.value = "In room. Waiting for other party to join..."
+        }
+    }
+
+    fun setAiProxyMode(enabled: Boolean) {
+        isAiProxyEnabled.value = enabled
+        val room = activeRoom
+        if (room != null) {
+            scope.launch {
+                try {
+                    // When AI speaks for Phone A, mute Phone A mic AND silence speaker/remote audio.
+                    // When Phone A speaks, unmute mic AND restore speaker/remote audio.
+                    applyStealthAudioOutput(room, silent = enabled)
+                    room.localParticipant.setMicrophoneEnabled(!enabled)
+                    isMicMuted.value = enabled
+                } catch (e: Exception) {
+                    Log.e(TAG, "Could not update microphone/audio for AI proxy mode: ${e.message}", e)
+                }
+                publishAiProxyState(room, enabled)
+            }
+        }
+        if (isAgentInRoom.value) {
+            agentStatusMessage.value = if (enabled) {
+                "AI Safety Assistant: Speaking for Phone A (Silent)"
+            } else {
+                "AI Safety Assistant: Paused (You speak)"
+            }
+        }
+        Log.i(TAG, "AI Proxy Mode set to: ${if (enabled) "AI_SPEAKS_SILENT" else "USER_SPEAKS"}")
+    }
+
+    private fun applyStealthAudioOutput(room: Room, silent: Boolean) {
+        try {
+            room.setSpeakerMute(silent)
+            val targetVolume = if (silent) 0.0 else 1.0
+            for (remote in room.remoteParticipants.values) {
+                for ((_, track) in remote.audioTrackPublications) {
+                    if (track is RemoteAudioTrack) {
+                        track.setVolume(targetVolume)
+                    }
+                }
+            }
+            Log.i(TAG, "Phone A audio output stealth mode: silent=$silent")
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not apply stealth audio output (silent=$silent): ${e.message}")
+        }
+    }
+
+    private fun publishAiProxyState(room: Room, enabled: Boolean) {
+        scope.launch {
+            try {
+                val payload = """{"type":"ai_proxy_mode","enabled":$enabled}""".toByteArray(Charsets.UTF_8)
+                room.localParticipant.publishData(data = payload)
+                Log.i(TAG, "Published AI proxy mode over LiveKit data channel: enabled=$enabled")
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not publish AI proxy mode over data channel: ${e.message}")
+            }
         }
     }
 
@@ -445,6 +534,7 @@ object LiveKitCallManager {
         activeRoomName.value = null
         isMicMuted.value = false
         isAgentInRoom.value = false
+        isAiProxyEnabled.value = true
         agentStatusMessage.value = "AI Assistant: Standby"
 
         val ctx = context?.applicationContext ?: applicationContext

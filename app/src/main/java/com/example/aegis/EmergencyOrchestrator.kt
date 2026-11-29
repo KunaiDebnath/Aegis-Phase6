@@ -158,10 +158,11 @@ object EmergencyOrchestrator {
                     sdf.format(Date(it.timestamp))
                 }
 
+                val activeCallerId = CallSignalingClient.currentDeviceId.value.ifBlank { "phone-a" }
                 val response = withContext(Dispatchers.IO) {
                     AegisApiClient.api.createEmergency(
                         SOSRequest(
-                            device_id = "phone-a",
+                            device_id = activeCallerId,
                             idempotency_key = newIdempotencyKey,
                             trigger_source = source,
                             latitude = acquiredLocation?.latitude,
@@ -182,7 +183,6 @@ object EmergencyOrchestrator {
                     backendMessage.value = "Backend: ${body.message}$locNote [Trigger: $source]"
 
                     // Automatically initiate authorized emergency audio call on Phone A
-                    val activeCallerId = CallSignalingClient.currentDeviceId.value.ifBlank { "phone-a" }
                     try {
                         LiveKitCallManager.startCall(
                             context = context.applicationContext,
@@ -190,7 +190,9 @@ object EmergencyOrchestrator {
                             deviceId = activeCallerId,
                             displayName = "Phone A (Requester)"
                         )
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w(TAG, "LiveKit startCall error: ${e.message}", e)
+                    }
 
                     // Phase 6: Dispatch real-time incoming emergency call invitation to Phone B
                     try {
@@ -200,7 +202,9 @@ object EmergencyOrchestrator {
                             recipientDeviceId = "phone-b",
                             callerDisplayName = "Phone A (Requester)"
                         )
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Call invitation dispatch error: ${e.message}", e)
+                    }
 
                     // Phase 8: Asynchronously dispatch AI voice agent to the incident room without blocking
                     dispatchVoiceAgentAsync(canonicalEventId, activeCallerId)
@@ -267,10 +271,11 @@ object EmergencyOrchestrator {
                     sdf.format(Date(it.timestamp))
                 }
 
+                val activeCallerId = CallSignalingClient.currentDeviceId.value.ifBlank { "phone-a" }
                 val response = withContext(Dispatchers.IO) {
                     AegisApiClient.api.createEmergency(
                         SOSRequest(
-                            device_id = "phone-a",
+                            device_id = activeCallerId,
                             idempotency_key = currentKey, // REUSING SAME KEY
                             trigger_source = source,
                             latitude = loc?.latitude,
@@ -289,7 +294,6 @@ object EmergencyOrchestrator {
                     val locNote = if (loc != null) " (GPS coordinates stored)" else ""
                     backendMessage.value = "Backend: ${body.message}$locNote [Trigger: $source]"
 
-                    val activeCallerId = CallSignalingClient.currentDeviceId.value.ifBlank { "phone-a" }
                     if (!LiveKitCallManager.isCallActive) {
                         try {
                             LiveKitCallManager.startCall(

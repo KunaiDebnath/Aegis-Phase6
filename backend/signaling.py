@@ -37,6 +37,9 @@ class SignalingConnectionManager:
         clean_id = device_id.strip()
         return bool(self._active_connections.get(clean_id))
 
+    def connected_device_ids(self) -> list[str]:
+        return sorted(self._active_connections.keys())
+
     async def send_to_device(self, device_id: str, message: dict) -> bool:
         """
         Sends a JSON signaling message to all active sockets for a given device_id.

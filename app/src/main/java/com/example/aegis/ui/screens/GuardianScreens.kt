@@ -742,9 +742,10 @@ fun LiveAudioCallScreen(
 
         if (LiveKitCallManager.isAgentInRoom.value) {
             Spacer(modifier = Modifier.height(6.dp))
+            val aiEnabled = LiveKitCallManager.isAiProxyEnabled.value
             AegisStatusPill(
-                label = "AI Safety Assistant Active",
-                tone = AegisStatusTone.GOOD
+                label = if (aiEnabled) "AI Assistant Speaking for Victim" else "AI Assistant Paused",
+                tone = if (aiEnabled) AegisStatusTone.GOOD else AegisStatusTone.WAIT
             )
         }
 
@@ -756,7 +757,41 @@ fun LiveAudioCallScreen(
             color = Color(0xFFBAC6D2)
         )
 
-        Spacer(modifier = Modifier.height(44.dp))
+        val isRequesterDevice = !CallSignalingClient.currentDeviceId.value.equals("phone-b", ignoreCase = true)
+        if (isRequesterDevice && !isEnded) {
+            val aiEnabled = LiveKitCallManager.isAiProxyEnabled.value
+            Spacer(modifier = Modifier.height(20.dp))
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 24.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (aiEnabled) Color(0xFF1E3A5F) else AegisRed)
+                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(16.dp))
+                    .clickable(enabled = isConnected) {
+                        LiveKitCallManager.setAiProxyMode(!aiEnabled)
+                    }
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = if (aiEnabled) "AI Speaks for Me (Active)" else "Speak Myself (Active)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AegisWhite
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (aiEnabled) "Mic & speaker silent · Tap to switch to your voice" else "Mic & audio live · Tap to let AI speak silently",
+                        fontSize = 11.sp,
+                        color = Color(0xFFE2E8F0)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(24.dp))
+        } else {
+            Spacer(modifier = Modifier.height(44.dp))
+        }
 
         // Call Controls: Mute and Speaker
         Row(
