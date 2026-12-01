@@ -19,6 +19,8 @@ class LiveKitCallingUnitTest {
         LiveKitCallManager.activeRoomName.value = null
         LiveKitCallManager.activeEventId.value = null
         LiveKitCallManager.isMicMuted.value = false
+        LiveKitCallManager.isAgentInRoom.value = false
+        LiveKitCallManager.agentStatusMessage.value = "AI Assistant: Standby"
     }
 
     @Test
@@ -96,6 +98,8 @@ class LiveKitCallingUnitTest {
         LiveKitCallManager.activeRoomName.value = "emergency-test-room"
         LiveKitCallManager.remoteParticipantName.value = "Phone B"
         LiveKitCallManager.isMicMuted.value = true
+        LiveKitCallManager.isAgentInRoom.value = true
+        LiveKitCallManager.agentStatusMessage.value = "AI Safety Assistant: Active in call"
 
         LiveKitCallManager.endCall(context = null)
 
@@ -104,6 +108,36 @@ class LiveKitCallingUnitTest {
         assertFalse(LiveKitCallManager.isMicMuted.value)
         assertEquals(null, LiveKitCallManager.remoteParticipantName.value)
         assertEquals(null, LiveKitCallManager.activeRoomName.value)
+        assertFalse(LiveKitCallManager.isAgentInRoom.value)
+        assertEquals("AI Assistant: Standby", LiveKitCallManager.agentStatusMessage.value)
+    }
+
+    @Test
+    fun testVoiceAgentDataModels() {
+        val eventId = UUID.randomUUID().toString()
+        val dispatchReq = VoiceAgentDispatchRequest(event_id = eventId, device_id = "phone-a")
+        assertEquals(eventId, dispatchReq.event_id)
+        assertEquals("phone-a", dispatchReq.device_id)
+
+        val dispatchResp = VoiceAgentDispatchResponse(
+            session_id = "va-session-123",
+            event_id = eventId,
+            room_name = "emergency-$eventId",
+            status = "dispatched",
+            message = "Voice agent dispatched to room."
+        )
+        assertEquals("va-session-123", dispatchResp.session_id)
+        assertEquals("dispatched", dispatchResp.status)
+
+        val statusResp = VoiceAgentStatusResponse(
+            event_id = eventId,
+            has_session = true,
+            status = "active",
+            room_name = "emergency-$eventId",
+            created_at_iso = "2026-10-28T18:00:00Z"
+        )
+        assertTrue(statusResp.has_session)
+        assertEquals("active", statusResp.status)
     }
 
     @Test

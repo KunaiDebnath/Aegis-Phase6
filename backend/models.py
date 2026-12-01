@@ -107,6 +107,12 @@ class TrustedContact(Base):
         default=lambda: datetime.now(timezone.utc),
     )
 
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
 
 class CallInvitation(Base):
     __tablename__ = "call_invitations"
@@ -184,3 +190,55 @@ class DeviceRegistration(Base):
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
     )
+
+
+class VoiceAgentSession(Base):
+    __tablename__ = "voice_agent_sessions"
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4()),
+    )
+
+    emergency_event_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("emergency_events.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    room_name: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+    )
+
+    agent_identity: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+        default="aegis-ai-agent",
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="starting",  # starting, active, ended, failed
+        index=True,
+    )
+
+    dispatched_by: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    ended_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+

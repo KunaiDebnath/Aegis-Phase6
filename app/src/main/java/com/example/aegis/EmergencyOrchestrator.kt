@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.telephony.SmsManager
+import android.util.Log
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * Guarantees that voice and manual triggers invoke the exact same orchestration pipeline.
  */
 object EmergencyOrchestrator {
+
+    private const val TAG = "AEGIS_Orchestrator"
 
     const val ACTION_SMS_SENT = "com.example.aegis.ACTION_SMS_SENT"
     const val ACTION_SMS_DELIVERED = "com.example.aegis.ACTION_SMS_DELIVERED"
@@ -72,7 +75,7 @@ object EmergencyOrchestrator {
      */
     fun triggerEmergency(
         context: Context,
-        recipient: String,
+        recipient: String = "",
         source: String = "manual",
         onFinished: (() -> Unit)? = null
     ): Boolean {
@@ -81,11 +84,12 @@ object EmergencyOrchestrator {
             return false
         }
 
-        val targetRecipient = recipient.ifBlank { emergencyRecipientNumber.value }
-        if (targetRecipient.isBlank() || !EmergencyUtils.isValidPhoneNumber(targetRecipient)) {
-            EmergencyTriggerGuard.reset()
-            return false
+        val targetRecipient = recipient.ifBlank {
+            emergencyRecipientNumber.value.ifBlank {
+                EmergencyContactManager.savedContactPhone.value ?: AegisPreferences.getEmergencyContactPhone(context) ?: ""
+            }
         }
+        val hasValidRecipient = targetRecipient.isNotBlank() && EmergencyUtils.isValidPhoneNumber(targetRecipient)
 
         isInitiating.value = true
         isSosActive.value = true
@@ -103,8 +107,13 @@ object EmergencyOrchestrator {
         backendStatus.value = BackendSyncStatus.SENDING
         backendMessage.value = "Sending emergency event to backend ($source)..."
 
-        smsStatus.value = SmsDeliveryStatus.INITIATED
-        smsMessage.value = "Preparing emergency SMS alert ($source)..."
+        if (hasValidRecipient) {
+            smsStatus.value = SmsDeliveryStatus.INITIATED
+            smsMessage.value = "Preparing emergency SMS alert ($source)..."
+        } else {
+            smsStatus.value = SmsDeliveryStatus.SENT_FAILED
+            smsMessage.value = "Emergency contact is not configured. SMS alert could not be dispatched."
+        }
 
         scope.launch {
             val locationProvider = EmergencyLocationProvider(context.applicationContext)
@@ -149,10 +158,11 @@ object EmergencyOrchestrator {
                     sdf.format(Date(it.timestamp))
                 }
 
+                val activeCallerId = CallSignalingClient.currentDeviceId.value.ifBlank { "phone-a" }
                 val response = withContext(Dispatchers.IO) {
                     AegisApiClient.api.createEmergency(
                         SOSRequest(
-                            device_id = "phone-a",
+                            device_id = activeCallerId,
                             idempotency_key = newIdempotencyKey,
                             trigger_source = source,
                             latitude = acquiredLocation?.latitude,
@@ -173,7 +183,6 @@ object EmergencyOrchestrator {
                     backendMessage.value = "Backend: ${body.message}$locNote [Trigger: $source]"
 
                     // Automatically initiate authorized emergency audio call on Phone A
-                    val activeCallerId = CallSignalingClient.currentDeviceId.value.ifBlank { "phone-a" }
                     try {
                         LiveKitCallManager.startCall(
                             context = context.applicationContext,
@@ -181,7 +190,9 @@ object EmergencyOrchestrator {
                             deviceId = activeCallerId,
                             displayName = "Phone A (Requester)"
                         )
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w(TAG, "LiveKit startCall error: ${e.message}", e)
+                    }
 
                     // Phase 6: Dispatch real-time incoming emergency call invitation to Phone B
                     try {
@@ -191,7 +202,12 @@ object EmergencyOrchestrator {
                             recipientDeviceId = "phone-b",
                             callerDisplayName = "Phone A (Requester)"
                         )
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Call invitation dispatch error: ${e.message}", e)
+                    }
+
+                    // Phase 8: Asynchronously dispatch AI voice agent to the incident room without blocking
+                    dispatchVoiceAgentAsync(canonicalEventId, activeCallerId)
                 } else {
                     backendStatus.value = BackendSyncStatus.FAILED
                     backendMessage.value = "Backend returned HTTP ${response.code()}"
@@ -201,23 +217,29 @@ object EmergencyOrchestrator {
                 backendMessage.value = "Backend unavailable: ${e.message ?: "Network error"}"
             }
 
-            // 3. Attempt SMS dispatch independently (SMS is ALWAYS attempted, even if backend or location failed)
-            try {
-                val emergencyText = EmergencyUtils.buildEmergencySmsMessage(
-                    capturedEventId,
-                    newIdempotencyKey,
-                    acquiredLocation
-                )
-                sendSmsViaTelephony(
-                    context = context.applicationContext,
-                    recipient = targetRecipient,
-                    text = emergencyText,
-                    isTest = false
-                )
-            } catch (e: Exception) {
-                smsStatus.value = SmsDeliveryStatus.SENT_FAILED
-                smsMessage.value = "SMS dispatch failed: ${e.message ?: "Unknown error"}"
-            } finally {
+            // 3. Attempt SMS dispatch independently (only if recipient number is configured)
+            if (hasValidRecipient) {
+                try {
+                    val emergencyText = EmergencyUtils.buildEmergencySmsMessage(
+                        capturedEventId,
+                        newIdempotencyKey,
+                        acquiredLocation
+                    )
+                    sendSmsViaTelephony(
+                        context = context.applicationContext,
+                        recipient = targetRecipient,
+                        text = emergencyText,
+                        isTest = false
+                    )
+                } catch (e: Exception) {
+                    smsStatus.value = SmsDeliveryStatus.SENT_FAILED
+                    smsMessage.value = "SMS dispatch failed: ${e.message ?: "Unknown error"}"
+                } finally {
+                    isInitiating.value = false
+                    EmergencyTriggerGuard.markWorkflowComplete()
+                    onFinished?.invoke()
+                }
+            } else {
                 isInitiating.value = false
                 EmergencyTriggerGuard.markWorkflowComplete()
                 onFinished?.invoke()
@@ -249,10 +271,11 @@ object EmergencyOrchestrator {
                     sdf.format(Date(it.timestamp))
                 }
 
+                val activeCallerId = CallSignalingClient.currentDeviceId.value.ifBlank { "phone-a" }
                 val response = withContext(Dispatchers.IO) {
                     AegisApiClient.api.createEmergency(
                         SOSRequest(
-                            device_id = "phone-a",
+                            device_id = activeCallerId,
                             idempotency_key = currentKey, // REUSING SAME KEY
                             trigger_source = source,
                             latitude = loc?.latitude,
@@ -276,11 +299,26 @@ object EmergencyOrchestrator {
                             LiveKitCallManager.startCall(
                                 context = context.applicationContext,
                                 eventId = canonicalEventId,
-                                deviceId = "phone-a",
+                                deviceId = activeCallerId,
                                 displayName = "Phone A (Requester)"
                             )
                         } catch (_: Exception) {}
                     }
+
+                    // Phase 7: Ensure incoming emergency call invitation is dispatched to Phone B upon backend recovery
+                    if (CallSignalingClient.activeOutgoingInvitationId.value == null) {
+                        try {
+                            CallSignalingClient.createInvitation(
+                                emergencyEventId = canonicalEventId,
+                                callerDeviceId = activeCallerId,
+                                recipientDeviceId = "phone-b",
+                                callerDisplayName = "Phone A (Requester)"
+                            )
+                        } catch (_: Exception) {}
+                    }
+
+                    // Phase 8: Asynchronously dispatch AI voice agent upon backend recovery
+                    dispatchVoiceAgentAsync(canonicalEventId, activeCallerId)
                 } else {
                     backendStatus.value = BackendSyncStatus.FAILED
                     backendMessage.value = "Backend returned HTTP ${response.code()}"
@@ -294,15 +332,43 @@ object EmergencyOrchestrator {
         }
     }
 
+    private fun dispatchVoiceAgentAsync(eventId: String, callerId: String) {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    AegisApiClient.api.dispatchVoiceAgent(
+                        VoiceAgentDispatchRequest(
+                            event_id = eventId,
+                            device_id = callerId
+                        )
+                    )
+                }
+                Log.i(TAG, "Voice agent dispatch requested asynchronously for event: $eventId")
+            } catch (e: Exception) {
+                Log.w(TAG, "Non-blocking AI voice agent dispatch notice: ${e.message}")
+            }
+        }
+    }
+
     /**
      * Explicit deliberate retry of the emergency SMS alert.
      */
-    fun retrySms(context: Context, recipient: String) {
+    fun retrySms(context: Context, recipient: String = "") {
         if (isInitiating.value) return
         val currentKey = currentIdempotencyKey.value
         val eventId = backendEventId.value
         val loc = currentLocation.value
-        val targetRecipient = recipient.ifBlank { emergencyRecipientNumber.value }
+        val targetRecipient = recipient.ifBlank {
+            emergencyRecipientNumber.value.ifBlank {
+                EmergencyContactManager.savedContactPhone.value ?: AegisPreferences.getEmergencyContactPhone(context) ?: ""
+            }
+        }
+
+        if (targetRecipient.isBlank() || !EmergencyUtils.isValidPhoneNumber(targetRecipient)) {
+            smsStatus.value = SmsDeliveryStatus.SENT_FAILED
+            smsMessage.value = "Emergency contact is not configured. Configure Phone B's number first."
+            return
+        }
 
         smsStatus.value = SmsDeliveryStatus.INITIATED
         smsMessage.value = "Deliberate SMS retry initiated..."
@@ -324,8 +390,20 @@ object EmergencyOrchestrator {
     /**
      * Sends non-emergency diagnostic test SMS.
      */
-    fun sendTestSms(context: Context, recipient: String) {
+    fun sendTestSms(context: Context, recipient: String = "") {
         if (isInitiating.value) return
+
+        val targetRecipient = recipient.ifBlank {
+            emergencyRecipientNumber.value.ifBlank {
+                EmergencyContactManager.savedContactPhone.value ?: AegisPreferences.getEmergencyContactPhone(context) ?: ""
+            }
+        }
+
+        if (targetRecipient.isBlank() || !EmergencyUtils.isValidPhoneNumber(targetRecipient)) {
+            testSmsStatus.value = SmsDeliveryStatus.SENT_FAILED
+            testSmsMessage.value = "Emergency contact is not configured. Configure Phone B's number first."
+            return
+        }
 
         testSmsStatus.value = SmsDeliveryStatus.INITIATED
         testSmsMessage.value = "Initiating test SMS..."
@@ -334,7 +412,7 @@ object EmergencyOrchestrator {
             val testText = EmergencyUtils.buildTestSmsMessage()
             sendSmsViaTelephony(
                 context = context.applicationContext,
-                recipient = recipient,
+                recipient = targetRecipient,
                 text = testText,
                 isTest = true
             )
@@ -351,6 +429,9 @@ object EmergencyOrchestrator {
         try {
             LiveKitCallManager.endCall()
         } catch (_: Exception) {}
+
+        CallSignalingClient.activeOutgoingInvitationId.value = null
+        CallSignalingClient.callerFeedbackMessage.value = null
 
         EmergencyTriggerGuard.reset()
         isSosActive.value = false

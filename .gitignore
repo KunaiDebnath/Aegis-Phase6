@@ -14,6 +14,12 @@ backend/__pycache__/
 livekit/*.exe
 livekit/*.zip
 
+# Agent
+agent/.env
+agent/venv/
+agent/__pycache__/
+agent/*.pyc
+
 /.idea/caches
 /.idea/libraries
 /.idea/modules.xml
@@ -38,4 +44,10 @@ backend/__pycache__/
 # LiveKit binaries
 livekit/*.exe
 livekit/*.zip
+
+# Agent
+agent/.env
+agent/venv/
+agent/__pycache__/
+agent/*.pyc
 

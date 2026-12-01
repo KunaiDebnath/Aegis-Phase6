@@ -28,10 +28,13 @@ class CallActionReceiver : BroadcastReceiver() {
         when (action) {
             EmergencyCallNotificationManager.ACTION_ANSWER_CALL -> {
                 Log.i(TAG, "User tapped ANSWER for invitation: $invitationId")
-                val deviceId = CallSignalingClient.currentDeviceId.value
+                val appCtx = context.applicationContext
+                AegisApiClient.baseUrl = AegisPreferences.getBaseUrl(appCtx)
+                val deviceId = AegisPreferences.getDeviceId(appCtx)
+                CallSignalingClient.currentDeviceId.value = deviceId
 
                 CallSignalingClient.answerInvitation(
-                    context = context,
+                    context = appCtx,
                     invitationId = invitationId,
                     deviceId = deviceId,
                     displayName = "Phone B (Trusted Contact)"
@@ -53,9 +56,11 @@ class CallActionReceiver : BroadcastReceiver() {
 
             EmergencyCallNotificationManager.ACTION_DISMISS_CALL -> {
                 Log.i(TAG, "User tapped DISMISS for invitation: $invitationId")
-                val deviceId = CallSignalingClient.currentDeviceId.value
+                val appCtx = context.applicationContext
+                AegisApiClient.baseUrl = AegisPreferences.getBaseUrl(appCtx)
+                val deviceId = AegisPreferences.getDeviceId(appCtx)
                 CallSignalingClient.dismissInvitation(
-                    context = context,
+                    context = appCtx,
                     invitationId = invitationId,
                     deviceId = deviceId
                 )

@@ -7,6 +7,7 @@ import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.POST
+import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
@@ -136,7 +137,48 @@ data class RegisterFcmTokenRequest(
     val fcm_token: String
 )
 
+data class ServerDiscoveryResponse(
+    val service: String,
+    val status: String,
+    val server_name: String? = null,
+    val lan_ip: String,
+    val api_port: Int = 8000,
+    val api_base_url: String,
+    val livekit_url: String,
+    val livekit_port: Int = 7880,
+    val version: String? = null
+)
+
+data class VoiceAgentDispatchRequest(
+    val event_id: String,
+    val device_id: String? = null
+)
+
+data class VoiceAgentDispatchResponse(
+    val session_id: String,
+    val event_id: String,
+    val room_name: String,
+    val status: String,
+    val message: String
+)
+
+data class VoiceAgentStatusResponse(
+    val event_id: String,
+    val has_session: Boolean,
+    val status: String,
+    val room_name: String? = null,
+    val created_at_iso: String? = null
+)
+
+
 interface AegisApi {
+
+    @GET("health")
+    suspend fun getHealthCheck(): Response<Map<String, Any?>>
+
+    @GET("api/discovery")
+    suspend fun getDiscoveryMetadata(): Response<ServerDiscoveryResponse>
+
     @POST("api/emergencies")
     suspend fun createEmergency(
         @Body request: SOSRequest
@@ -190,12 +232,33 @@ interface AegisApi {
     suspend fun registerFcmToken(
         @Body request: RegisterFcmTokenRequest
     ): Response<Map<String, String>>
+
+    @GET("api/contacts/{deviceId}/emergency")
+    suspend fun getEmergencyContact(
+        @Path("deviceId") deviceId: String
+    ): Response<EmergencyContactResponse>
+
+    @PUT("api/contacts/{deviceId}/emergency")
+    suspend fun saveEmergencyContact(
+        @Path("deviceId") deviceId: String,
+        @Body request: SaveEmergencyContactRequest
+    ): Response<EmergencyContactResponse>
+
+    @POST("api/calls/voice-agent/dispatch")
+    suspend fun dispatchVoiceAgent(
+        @Body request: VoiceAgentDispatchRequest
+    ): Response<VoiceAgentDispatchResponse>
+
+    @GET("api/calls/voice-agent/{eventId}/status")
+    suspend fun getVoiceAgentStatus(
+        @Path("eventId") eventId: String
+    ): Response<VoiceAgentStatusResponse>
 }
 
 object AegisApiClient {
 
     // Default laptop Wi-Fi IPv4 address.
-    const val DEFAULT_BASE_URL = "http://192.168.1.4:8000/"
+    const val DEFAULT_BASE_URL = "https://fig-waters-carry-harbour.trycloudflare.com"
 
     @Volatile
     private var currentBaseUrl: String = DEFAULT_BASE_URL
@@ -222,9 +285,9 @@ object AegisApiClient {
 
     fun buildRetrofit(url: String): AegisApi {
         val okHttpClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .build()
 
         return Retrofit.Builder()
